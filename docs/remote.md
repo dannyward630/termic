@@ -723,9 +723,12 @@ funnels consult it:
 - `git_bytes` / `git_raw` (lib.rs): the git panel, diff, stage, commit,
   push, the finder's listing.
 - `task_dir_list`, `task_file_read`, `task_file_write`,
-  `task_file_writable`: the file tree and the editor (a write goes to a
-  temp file and is renamed over). A relative path that could climb out of the task is refused before it
-  is sent.
+  `task_file_writable`: the file tree and editor use POSIX paths on the
+  server, including from a Windows desktop. A write goes to a temp file
+  and is renamed over. A relative path that could climb out of the task is
+  refused before it is sent.
+- `task_file_diff_sides`: Git supplies the committed and staged blobs on
+  the server, and the live side reads the server worktree.
 - `repo_config::load` / `save`: a server repo's `.termic.yaml`.
 - forge.rs `cli_command`: gh, glab and az run on this Mac from home, with
   `GH_REPO` from the box's origin remote; PR status and create name the

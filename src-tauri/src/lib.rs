@@ -20330,7 +20330,7 @@ async fn task_file_read(id: String, path: String) -> Result<String, String> {
     if let Some(server) = server_projects::server_for_path(Path::new(&w.path)) {
         let base = PathBuf::from(&w.path);
         let file = server_rel(&base, &path)?;
-        let (code, out, err) = server_projects::exec_on(&server, &base, &["head", "-c", "2000001", "--", &file.to_string_lossy()], &[])?;
+        let (code, out, err) = server_projects::exec_on(&server, &base, &["head", "-c", "2000001", "--", &file], &[])?;
         if code != 0 {
             return Err(err.trim().to_string());
         }
@@ -20642,10 +20642,9 @@ async fn task_file_write(id: String, path: String, content: String) -> Result<()
     if let Some(server) = server_projects::server_for_path(Path::new(&w.path)) {
         let base = PathBuf::from(&w.path);
         let file = server_rel(&base, &path)?;
-        let f = file.to_string_lossy();
         let (code, _, err) = server_projects::exec_with_stdin(
             &server, &base,
-            &["sh", "-c", BOX_WRITE_SH, "sh", &f],
+            &["sh", "-c", BOX_WRITE_SH, "sh", &file],
             &[], Some(content.as_bytes()),
         )?;
         return if code == 0 { Ok(()) } else { Err(format!("write failed: {}", err.trim())) };
@@ -21576,13 +21575,16 @@ fn task_file_diff_sides_for_task(w: &Task, path: &str, scope: Option<&str>) -> R
     //
     // Both sides are read as BYTES: `git()` lossily decodes, which turned a
     // PNG blob into a screenful of replacement characters.
-    let modified_path = safe_task_path(&cwd, &rel_path).ok();
+    let server = server_projects::server_for_path(&cwd);
+    let modified_path = server.is_none().then(|| safe_task_path(&cwd, &rel_path).ok()).flatten();
     // Uncapped, like the `git show` sides: a cap here would report an
     // oversized file as MISSING, i.e. as a deletion. Size only decides what
     // gets shipped to the webview (`diff_sides_kind`), not what exists.
-    let read_worktree = || match &modified_path {
-        Some(p) if p.exists() => fs::read(p).ok(),
-        _ => None,
+    let read_worktree = || {
+        if let Some(server) = &server {
+            return read_server_worktree_file(server, &cwd, &rel_path);
+        }
+        Ok(modified_path.as_ref().and_then(|p| fs::read(p).ok()))
     };
     // `./` is what makes these CWD-relative. Bare `HEAD:<path>` is resolved
     // from the repository ROOT however deep the cwd is, so for a project that
@@ -21600,10 +21602,10 @@ fn task_file_diff_sides_for_task(w: &Task, path: &str, scope: Option<&str>) -> R
     let base_sha = scope.and_then(|s| s.strip_prefix("base:")).filter(|s| is_commit_ish(s));
     let (original, modified) = match (commit_sha, base_sha, scope) {
         (Some(sha), _, _) => (show_at(&format!("{sha}^")), show_at(sha)),
-        (None, Some(sha), _) => (show_at(sha), read_worktree()),
+        (None, Some(sha), _) => (show_at(sha), read_worktree()?),
         (None, None, Some("staged")) => (show_head(), show_index()),
-        (None, None, Some("unstaged")) => (show_index(), read_worktree()),
-        _ => (show_head(), read_worktree()),
+        (None, None, Some("unstaged")) => (show_index(), read_worktree()?),
+        _ => (show_head(), read_worktree()?),
     };
     let fp = modified_path.as_deref().map(file_fp).unwrap_or_default();
     // `safe_task_path` canonicalizes, so a deleted file leaves `modified_path`
@@ -21650,42 +21652,47 @@ fn task_file_diff_for_task(w: &Task, path: &str) -> Result<String, String> {
         return Ok(tracked_diff);
     }
     // Maybe it's untracked — synthesize a "new file" diff.
-    let abs = match safe_task_path(&cwd, &rel_path) {
-        Ok(p) => p,
-        Err(_) => return Ok(String::new()),
+    let content = if let Some(server) = server_projects::server_for_path(&cwd) {
+        read_server_worktree_file(&server, &cwd, &rel_path)?.and_then(|b| String::from_utf8(b).ok())
+    } else {
+        safe_task_path(&cwd, &rel_path).ok().and_then(|p| fs::read_to_string(p).ok())
     };
-    if abs.exists() {
-        if let Ok(content) = fs::read_to_string(&abs) {
-            let mut out = String::new();
-            out.push_str(&format!("diff --git a/{p} b/{p}\n", p = path));
-            out.push_str(&format!("new file\n--- /dev/null\n+++ b/{p}\n", p = path));
-            let lines: Vec<&str> = content.lines().collect();
-            out.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
-            for ln in &lines {
-                out.push('+');
-                out.push_str(ln);
-                out.push('\n');
-            }
-            return Ok(out);
-        }
+    let Some(content) = content else { return Ok(String::new()); };
+    let mut out = String::new();
+    out.push_str(&format!("diff --git a/{p} b/{p}\n", p = path));
+    out.push_str(&format!("new file\n--- /dev/null\n+++ b/{p}\n", p = path));
+    let lines: Vec<&str> = content.lines().collect();
+    out.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
+    for ln in &lines {
+        out.push('+');
+        out.push_str(ln);
+        out.push('\n');
     }
-    Ok(String::new())
+    Ok(out)
 }
 
 #[tauri::command]
-fn task_file_diff_sides(
+async fn task_file_diff_sides(
     id: String,
     path: String,
     scope: Option<String>,
 ) -> Result<FileDiffSides, String> {
-    let w = load_tasks_all().into_iter().find(|w| w.id == id).ok_or("no task")?;
-    task_file_diff_sides_for_task(&w, &path, scope.as_deref())
+    tauri::async_runtime::spawn_blocking(move || {
+        let w = load_tasks_all().into_iter().find(|w| w.id == id).ok_or("no task")?;
+        task_file_diff_sides_for_task(&w, &path, scope.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn task_file_diff(id: String, path: String) -> Result<String, String> {
-    let w = load_tasks_all().into_iter().find(|w| w.id == id).ok_or("no task")?;
-    task_file_diff_for_task(&w, &path)
+async fn task_file_diff(id: String, path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let w = load_tasks_all().into_iter().find(|w| w.id == id).ok_or("no task")?;
+        task_file_diff_for_task(&w, &path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -21766,13 +21773,30 @@ async fn task_dir_list(id: String, rel: String, heal: bool) -> Result<Vec<FileEn
 
 /// A relative path inside a server task, refused if it could climb out
 /// (`..`, absolute): the box checks its project fence, this keeps the
-/// request inside the task too.
-fn server_rel(base: &Path, rel: &str) -> Result<PathBuf, String> {
-    let p = Path::new(rel);
-    if p.is_absolute() || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+/// request inside the task too. The server uses POSIX paths even when
+/// the desktop uses Windows paths.
+fn server_rel(base: &Path, rel: &str) -> Result<String, String> {
+    if rel.starts_with('/') || rel.split('/').any(|part| part == "..") {
         return Err(format!("{rel}: outside the task"));
     }
-    Ok(if rel.is_empty() { base.to_path_buf() } else { base.join(p) })
+    let base = base.to_string_lossy();
+    Ok(if rel.is_empty() { base.into_owned() } else { format!("{}/{rel}", base.trim_end_matches('/')) })
+}
+
+const SERVER_WORKTREE_READ_SH: &str = r#"if [ -f "$1" ]; then exec cat -- "$1"; else exit 44; fi"#;
+
+/// Read the live side of a server diff as bytes, distinguishing a missing
+/// file from an empty one and a failed connection from a deletion.
+fn read_server_worktree_file(server: &str, cwd: &Path, rel: &str) -> Result<Option<Vec<u8>>, String> {
+    let path = server_rel(cwd, rel)?;
+    let (code, bytes, err) = server_projects::exec_on(
+        server, cwd, &["sh", "-c", SERVER_WORKTREE_READ_SH, "sh", &path], &[],
+    )?;
+    match code {
+        0 => Ok(Some(bytes)),
+        44 => Ok(None),
+        _ => Err(format!("{rel}: {}", err.trim())),
+    }
 }
 
 fn task_dir_list_sync(id: String, rel: String, heal: bool) -> Result<Vec<FileEntry>, String> {
@@ -21781,7 +21805,7 @@ fn task_dir_list_sync(id: String, rel: String, heal: bool) -> Result<Vec<FileEnt
     // A server task: list the folder on the box (server_projects.rs).
     if let Some(server) = server_projects::server_for_path(&base) {
         let dir = server_rel(&base, &rel)?;
-        let (code, out, err) = server_projects::exec_on(&server, &base, &["ls", "-1Ap", "--", &dir.to_string_lossy()], &[])?;
+        let (code, out, err) = server_projects::exec_on(&server, &base, &["ls", "-1Ap", "--", &dir], &[])?;
         if code != 0 {
             return Err(err.trim().to_string());
         }
@@ -40826,6 +40850,37 @@ mod tests {
         // the control: the same hook does run for a human create.
         add("human");
         assert!(marker.exists(), "the fixture hook never runs, so the check above proves nothing");
+    }
+
+    #[test]
+    fn server_rel_uses_posix_paths() {
+        let base = Path::new("/home/user/task");
+        assert_eq!(server_rel(base, "").unwrap(), "/home/user/task");
+        assert_eq!(server_rel(base, "src/tool.rs").unwrap(), "/home/user/task/src/tool.rs");
+        assert_eq!(server_rel(base, r"src/name\with backslash").unwrap(), r"/home/user/task/src/name\with backslash");
+        assert!(server_rel(base, "/outside").is_err());
+        assert!(server_rel(base, "src/../../outside").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_worktree_read_distinguishes_missing_empty_and_binary_files() {
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        let path = server_rel(dir.path(), "src/staged file").unwrap();
+        let read = || std::process::Command::new("sh")
+            .args(["-c", SERVER_WORKTREE_READ_SH, "sh", &path])
+            .output().unwrap();
+
+        assert_eq!(read().status.code(), Some(44));
+        fs::write(&path, []).unwrap();
+        let empty = read();
+        assert!(empty.status.success());
+        assert!(empty.stdout.is_empty());
+        fs::write(&path, [0xff, 0x00]).unwrap();
+        let binary = read();
+        assert!(binary.status.success());
+        assert_eq!(binary.stdout, [0xff, 0x00]);
     }
 
     #[test]
